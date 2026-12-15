@@ -1,9 +1,12 @@
 #!/bin/bash
-# Plantilla de /etc/cron.hourly/server-check v1.1
+# Plantilla de /etc/cron.hourly/server-check v1.2
 # Chequeos básicos del servidor. Envía correo a root si algo falla.
 
 set -u
 ALERTS=""
+# Días que puede esperar un reinicio pendiente antes de avisar: más que la
+# ventana de reinicio del servidor (automático de 16.4 o semanal).
+DIAS_REINICIO=8
 
 # Disco lleno (más del 85%)
 while read -r line; do
@@ -34,10 +37,10 @@ for svc in ssh chrony fail2ban; do
     fi
 done
 
-# Reinicio pendiente sin aplicar
-if [ -f /var/run/reboot-required ]; then
-    pkgs=$(cat /var/run/reboot-required.pkgs 2>/dev/null | tr '\n' ' ')
-    ALERTS="${ALERTS}Reinicio pendiente. Paquetes: ${pkgs}\n"
+# Reinicio pendiente que ya dejó pasar su ventana
+if [ -n "$(find /run/reboot-required -mtime +$((DIAS_REINICIO - 1)) 2>/dev/null)" ]; then
+    pkgs=$(cat /run/reboot-required.pkgs 2>/dev/null | tr '\n' ' ')
+    ALERTS="${ALERTS}Reinicio pendiente desde hace ${DIAS_REINICIO} días o más. Paquetes: ${pkgs}\n"
 fi
 
 # Si hay alertas, enviar correo

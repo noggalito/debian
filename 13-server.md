@@ -126,7 +126,7 @@ Las subsecciones que empiezan por **Opcional** son recomendables pero no impresc
 
 - [14.1 `auditd` — reglas mínimas](#141-auditd--reglas-mínimas)
 - [14.2 `debsums` — integridad de paquetes](#142-debsums--integridad-de-paquetes)
-- [14.3 AIDE — integridad de archivos del sistema](#143-aide--integridad-de-archivos-del-sistema)
+- [14.3 AIDE — integridad de los puntos de persistencia](#143-aide--integridad-de-los-puntos-de-persistencia)
 - [14.4 Revisión periódica de logs y registros](#144-revisión-periódica-de-logs-y-registros)
 - [14.5 `lynis` — auditoría periódica del baseline de seguridad](#145-lynis--auditoría-periódica-del-baseline-de-seguridad)
 
@@ -658,7 +658,7 @@ echo "ASSETS_BASE = ${ASSETS_BASE}"
 | `plantilla-etc-sysctl.d-99-hardening.conf.txt`          | v1.2    | 13.1    | `/etc/sysctl.d/99-hardening.conf`          | (sin variables)                                                                        |
 | `plantilla-etc-modprobe.d-99-hardening.conf.txt`        | v1.2    | 13.2    | `/etc/modprobe.d/99-hardening.conf`        | (sin variables)                                                                        |
 | `plantilla-etc-audit-rules.d-99-hardening.rules.txt`    | v1.1    | 14.1    | `/etc/audit/rules.d/99-hardening.rules`    | (sin variables)                                                                        |
-| `plantilla-etc-cron.hourly-server-check.txt`            | v1.1    | 19.2    | `/etc/cron.hourly/server-check`            | (sin variables)                                                                        |
+| `plantilla-etc-cron.hourly-server-check.txt`            | v1.2    | 19.2    | `/etc/cron.hourly/server-check`            | (sin variables)                                                                        |
 | `plantilla-etc-msmtprc.txt`                             | v1.3    | 20.4    | `/etc/msmtprc`                             | `$MIRELAY`, `$MIPUERTO_SMTP`, `$MIUSUARIO_SMTP`, `$MIFROM`                             |
 
 #### 3.3 Resumen de variables del manual
@@ -1783,7 +1783,7 @@ UMASK           027
 
 También alcanza a lo creado con `sudo`, que combina su 022 con la de la sesión: `sudo mkdir` deja 0750 y `sudo tee` 0640. Los servicios que corren como root no lo notan, pero las herramientas que corren como usuario dejan de leer esos archivos sin avisar (`systemd-analyze cat-config` omite un drop-in ilegible). Por eso, desde aquí, los archivos bajo `/etc` se crean con `install` y permisos explícitos.
 
-Lo mismo ocurre con las herramientas de debconf lanzadas con `sudo` (`debconf-set-selections`, `dpkg-reconfigure`): reescriben `/var/cache/debconf/config.dat` y `templates.dat` con 0640, y AIDE (14.3) lo marca como cambio. Se evita lanzándolas en una shell con `umask 022`, o se corrige después con `sudo chmod 0644 /var/cache/debconf/config.dat* /var/cache/debconf/templates.dat*`.
+Lo mismo ocurre con las herramientas de debconf lanzadas con `sudo` (`debconf-set-selections`, `dpkg-reconfigure`): reescriben `/var/cache/debconf/config.dat` y `templates.dat` con 0640, y las herramientas que leen debconf sin `sudo` dejan de verlos. Se evita lanzándolas en una shell con `umask 022`, o se corrige después con `sudo chmod 0644 /var/cache/debconf/config.dat* /var/cache/debconf/templates.dat*`.
 
 > **Nota:** con `pam_pwquality` activo, `PASS_MIN_LEN` se ignora y el mínimo es `minlen`. Se mantiene como respaldo.
 
@@ -2622,6 +2622,45 @@ wget "${ASSETS_BASE}/plantilla-etc-audit-rules.d-99-hardening.rules.txt" \
 sudo install -m 0640 -o root -g root /tmp/plantilla-etc-audit-rules.d-99-hardening.rules.txt /etc/audit/rules.d/99-hardening.rules
 ```
 
+**Puntos de persistencia:**
+
+Las reglas básicas vigilan identidad, privilegios, SSH, red y sysctl. Una intrusión que quiere sobrevivir a un reinicio suele dejar algo en otros lugares: una unidad de systemd, una tarea de cron, una biblioteca precargada, una llave SSH, un módulo PAM, un repositorio de paquetes o un ejecutable en `/usr/local`. Se vigilan con la clave `persistencia` y, los repositorios, con `paquetes`:
+
+```bash
+sudo install -m 0640 -o root -g root /dev/stdin /etc/audit/rules.d/98-persistencia.rules <<'EOF'
+# Puntos de persistencia (14.1). Un -w sobre un directorio cubre todo su árbol.
+-w /etc/systemd/system/   -p wa -k persistencia
+-w /etc/crontab           -p wa -k persistencia
+-w /etc/cron.d/           -p wa -k persistencia
+-w /etc/cron.hourly/      -p wa -k persistencia
+-w /etc/cron.daily/       -p wa -k persistencia
+-w /etc/cron.weekly/      -p wa -k persistencia
+-w /etc/cron.monthly/     -p wa -k persistencia
+-w /var/spool/cron/       -p wa -k persistencia
+-w /etc/ld.so.preload     -p wa -k persistencia
+-w /etc/ld.so.conf.d/     -p wa -k persistencia
+-w /etc/pam.d/            -p wa -k persistencia
+-w /etc/security/         -p wa -k persistencia
+-w /etc/modprobe.d/       -p wa -k persistencia
+-w /etc/profile.d/        -p wa -k persistencia
+-w /usr/local/bin/        -p wa -k persistencia
+-w /usr/local/sbin/       -p wa -k persistencia
+-w /root/.ssh/            -p wa -k ssh
+-w /etc/apt/sources.list.d/ -p wa -k paquetes
+-w /etc/apt/trusted.gpg.d/  -p wa -k paquetes
+-w /etc/apt/keyrings/       -p wa -k paquetes
+EOF
+```
+
+Por cada cuenta administrativa se agrega su `.ssh`, porque `-w` no acepta comodines:
+
+```bash
+echo "-w /home/${MIUSUARIO:?}/.ssh/ -p wa -k ssh" \
+  | sudo tee -a /etc/audit/rules.d/98-persistencia.rules
+```
+
+Las reglas se cargan con el paso siguiente. En un servidor ya en marcha, con `-e 2` activo, se cargan al reiniciar. Una ruta que no existe, como `/etc/ld.so.preload` en un sistema limpio, se vigila igual: si alguien la crea, queda registrado.
+
 **Recargar reglas:**
 
 ```bash
@@ -2652,6 +2691,23 @@ sudo aureport -u --summary
 # Resumen de ejecuciones como root por usuarios normales
 sudo ausearch -k root_exec | sudo aureport -x
 ```
+
+**Resumen diario.** `auditd` registra pero no avisa. Un script diario manda por correo los eventos de las claves vigiladas, solo los días en que los hay:
+
+```bash
+sudo install -m 0755 -o root -g root /dev/stdin /etc/cron.daily/auditd-resumen <<'EOF'
+#!/bin/sh
+# Resumen diario de cambios en archivos vigilados por auditd (14.1)
+set -u
+INFORME=$(for k in identidad privilegios ssh red sysctl persistencia paquetes; do
+    ausearch -k "$k" -ts yesterday -te today --format text 2>/dev/null
+done)
+[ -z "$INFORME" ] && exit 0
+printf '%s\n' "$INFORME" | mail -s "[auditd] $(hostname -s): cambios en archivos vigilados" root
+EOF
+```
+
+Cada línea dice quién (`auid`, la cuenta con que se entró, aunque luego se usara `sudo`), con qué programa y sobre qué archivo. Las actualizaciones de paquetes también aparecen, con `dpkg` o `apt` como programa; lo que merece atención es un cambio hecho por otro programa o por una cuenta que no se esperaba. El correo sale cuando la sección 20 está configurada.
 
 **Retención.** Debian trae `max_log_file = 8` (MB) y `num_logs = 5`, unos 40 MB. Con `root_exec`, cada orden lanzada con `sudo` registra todo lo que ejecuta, y una tarde de `apt install` rota los 40 MB en minutos y borra el registro del despliegue.[^audit-rotacion] Para 320 MB (32 MB × 10):
 
@@ -2689,9 +2745,9 @@ sudo debsums -ac
 /etc/audit/auditd.conf
 ```
 
-El primero es de 9.3.3, los dos siguientes de 9.4 y el último de la retención de 14.1. Los archivos de `/etc/default/` que se editan más adelante (`debsums` aquí mismo y `aide` en 14.3) es de esperar que aparezcan también en ejecuciones posteriores, pendiente de validación. Cualquier otro merece revisión.
+El primero es de 9.3.3, los dos siguientes de 9.4 y el último de la retención de 14.1. Los archivos de `/etc/default/` que se editan más adelante (`debsums` aquí mismo) es de esperar que aparezcan también en ejecuciones posteriores, pendiente de validación. Cualquier otro merece revisión.
 
-> `sshd_config` y los `common-*` de PAM no aparecen porque no son conffiles registrados por `dpkg`: el primero lo gestiona `ucf` y los segundos `pam-auth-update`. Los vigila AIDE (14.3).
+> `sshd_config` y los `common-*` de PAM no aparecen porque no son conffiles registrados por `dpkg`: el primero lo gestiona `ucf` y los segundos `pam-auth-update`. Los vigila `auditd` (14.1) y, si se usa, AIDE (14.3).
 
 **Escaneo automático:**
 
@@ -2703,205 +2759,131 @@ sudoedit /etc/default/debsums
 CRON_CHECK=daily
 ```
 
-El job de `/etc/cron.daily/debsums` usa `debsums -cs`, sin `-a`: solo escribe, y por tanto solo genera correo, cuando cambia un archivo de paquete. Los conffiles quedan para el `debsums -ac` manual y para AIDE.
+El job de `/etc/cron.daily/debsums` usa `debsums -cs`, sin `-a`: solo escribe, y por tanto solo genera correo, cuando cambia un archivo de paquete. Los conffiles quedan para el `debsums -ac` manual.
 
-#### 14.3 AIDE — integridad de archivos del sistema
+#### 14.3 AIDE — integridad de los puntos de persistencia
 
-**Opcional, recomendado.** Toma una foto criptográfica del sistema (hashes, permisos, propietarios) y avisa de cualquier cambio posterior, como un binario sustituido o una configuración alterada. A cambio, la base se rehace tras cada cambio legítimo; el caso más pesado es un point release (16.9). Un informe con miles de diferencias se ignora, y un control ignorado no existe.
+**Opcional.** Se usa cuando lo exige un marco de cumplimiento (PCI DSS 11.5, CIS) o cuando alguien va a leer sus informes y guardar la huella de su base fuera del servidor. Sin eso, `auditd` (14.1) y `debsums` (14.2) cubren lo mismo con menos mantenimiento.
+
+AIDE toma una foto de hashes, permisos y propietarios y, en cada check, avisa de lo que cambió. Vigilar todo el sistema produce cientos de diferencias legítimas por semana —actualizaciones, logs, cachés— y obliga a mantener exclusiones y a rehacer la base sin pausa; un informe largo deja de leerse, y un control ignorado no existe. Este manual lo limita a los puntos de persistencia: el informe sale vacío casi siempre, el check tarda segundos y una diferencia significa algo.
+
+Dos límites que conviene tener presentes:
+
+- Un atacante con root puede rehacer la base. Por eso cada informe incluye la huella SHA-256 de la base, y esa huella se guarda fuera del servidor al crearla o actualizarla: si la del informe no coincide con la guardada, la base fue alterada.
+- AIDE no ve procesos en memoria ni el interior de los contenedores. Los archivos de paquetes en `/usr` los cubre `debsums`.
 
 ##### Instalación
 
 ```bash
-sudo apt install -y aide aide-common
+sudo apt install -y aide
+sudo systemctl disable --now dailyaidecheck.timer
 ```
 
-`aide` es el binario; `aide-common` trae `/etc/aide/aide.conf`, `aideinit` y `dailyaidecheck`.
+El check diario de Debian recorre todo el sistema con la configuración general; se desactiva y se usa una configuración propia con su propio timer.
 
-> **Contenedores.** Sus capas e imágenes cambian en cada despliegue y llenan el informe. Se excluyen antes de generar la base:
->
-> ```bash
-> printf '%s\n' '!/var/lib/docker' '!/var/lib/containerd' \
->   | sudo install -m 0644 -o root -g root /dev/stdin /etc/aide/aide.conf.d/70_local_contenedores
-> sudo aide --config /etc/aide/aide.conf --config-check && echo "✓ configuración válida"
-> ```
->
-> El nombre del archivo solo admite letras, números, guiones y guiones bajos; con un punto, AIDE lo ignora sin avisar. La integridad de los contenedores se controla fijando cada imagen por su resumen, en el manual del rol.
-
-##### Exclusión del ruido propio de este servidor
-
-Debian ya trata como volátiles casi todas las rutas de `/var/log` y `/run`, pero no cinco que genera este manual ni el estado del cliente DHCP:
+##### Configuración
 
 ```bash
-printf '%s\n' '!/var/log/sudo-io' '!/var/log/audit' '!/var/log/aide/aideinit\.log$' '!/var/log/sysstat' \
-  | sudo install -m 0644 -o root -g root /dev/stdin /etc/aide/aide.conf.d/70_local_logs
-printf '%s\n' '!/run/faillock' '!/run/dhcpcd' \
-  | sudo install -m 0644 -o root -g root /dev/stdin /etc/aide/aide.conf.d/70_local_run
-sudo aide --config /etc/aide/aide.conf --config-check && echo "✓ configuración válida"
+sudo install -m 0644 -o root -g root /dev/stdin /etc/aide/persistencia.conf <<'EOF'
+# AIDE limitado a los puntos de persistencia (14.3)
+database_in=file:/var/lib/aide/persistencia.db
+database_out=file:/var/lib/aide/persistencia.db.new
+gzip_dbout=yes
+report_url=stdout
+report_summarize_changes=yes
+
+Persist = p+u+g+ftype+sha256
+
+/boot                     Persist
+/etc                      Persist
+/usr/local                Persist
+/root/\.ssh               Persist
+/home/[^/]+/\.ssh         Persist
+/var/spool/cron           Persist
+
+# Cambian solos, sin valor de seguridad
+!/etc/ld\.so\.cache$
+!/etc/adjtime$
+!/etc/\.pwd\.lock$
+!/etc/mtab$
+EOF
+sudo aide --config /etc/aide/persistencia.conf --config-check && echo "✓ configuración válida"
 ```
 
-- `/var/log/sudo-io`: un directorio nuevo por cada `sudo` (9.3.1), con retención propia en 18.2.1.
-- `/var/log/audit`: crece sin parar y lo protege `auditd` (14.1).
-- `/var/log/aide/aideinit.log`: se escribe después de la foto y, con `COPYNEWDB=no`, saldría todos los días. El punto escapado y el `$` limitan la exclusión a ese archivo, y los informes del mismo directorio siguen vigilados.
-- `/var/log/sysstat`: la recogida histórica de 19.1 reescribe el archivo del día cada 10 minutos.
-- `/run/faillock`: `pam_faillock` (9.3.3) lo actualiza en cada `sudo`.
-- `/run/dhcpcd`: cuando la concesión DHCP la gestiona dhcpcd (`/etc/resolv.conf` empieza con `# Generated by dhcpcd`), cada renovación reescribe su estado. Sin dhcpcd, la exclusión no tiene efecto.
+- `/etc` completo: configuración, unidades de systemd, cron, PAM, sudoers, módulos y repositorios. Incluye `sshd_config` y los `common-*` de PAM, que `debsums` no ve (14.2).
+- `/boot`: kernel, initramfs y cargador.
+- `/usr/local`: lo que se instala fuera de los paquetes.
+- Las `.ssh` de root y de las cuentas en `/home`.
+- `/var/spool/cron`: las crontabs de usuario.
 
-AIDE vigila también `/tmp`, `/root` y `/home`: un archivo de trabajo que exista al crear la base y desaparezca después, como un script o un informe guardado, sale en el informe como añadido o eliminado. Mientras se crea la base no se dejan archivos de trabajo en esas rutas, o se acepta esa diferencia en el primer check.
+Si la red usa DHCP y el cliente reescribe `/etc/resolv.conf`, se agrega `!/etc/resolv\.conf$`; `auditd` lo sigue vigilando con la clave `red`. Los directorios de datos de cada rol (contenedores, respaldos, bases de datos) quedan fuera del alcance y no necesitan exclusiones.
 
-##### Inicialización de la base de datos
-
-Recorre todo el sistema y tarda **entre 2 y 10 minutos**:
+##### Base inicial y huella
 
 ```bash
-sudo aideinit
+sudo aide --config /etc/aide/persistencia.conf --init
+sudo mv /var/lib/aide/persistencia.db.new /var/lib/aide/persistencia.db
+sudo sha256sum /var/lib/aide/persistencia.db
 ```
 
-Salida esperada:
+La huella se guarda fuera del servidor, en el gestor de contraseñas o en la bitácora del equipo. La base tarda segundos.
 
-```text
-Running aide --init...
-```
-
-La base queda en `aide.db.new` y se renombra para usarla como referencia:
+##### Check diario
 
 ```bash
-sudo mv /var/lib/aide/aide.db.new /var/lib/aide/aide.db
-```
-
-> Con `gzip_dbout=yes`, la base sale comprimida aunque no lleve `.gz`; `sudo file /var/lib/aide/aide.db` dice `gzip compressed data`.
-
-##### Verificación de la base de datos
-
-```bash
-sudo ls -la /var/lib/aide/
-```
-
-Salida esperada:
-
-```text
-drwx------  2 _aide root      4096 set 12 21:25 .
-drwxr-xr-x 28 root  root      4096 set 12 21:19 ..
--rw-------  1 _aide _aide 12761927 set 12 21:25 aide.db
-```
-
-Directorio y base son de `_aide`, sin shell, con `700` y `600`.
-
-##### Ejecución del primer check
-
-```bash
-sudo aide --config /etc/aide/aide.conf --check
-```
-
-Tarda lo mismo que la inicialización y parece colgado; no se interrumpe.
-
-##### Salida esperada
-
-**A) Sin diferencias:**
-
-```text
-AIDE 0.19.1 found NO differences between database and filesystem. Looks okay!!
-```
-
-**B) Con diferencias menores, habituales en la primera corrida:**
-
-```text
-Summary:
-  Total number of entries:    XXXXX
-  Added entries:              X
-  Removed entries:            0
-  Changed entries:            Y
-```
-
-En el despliegue de referencia, sin las exclusiones todavía, salieron 21 añadidas, 1 eliminada y 8 cambiadas, todas cubiertas por las exclusiones salvo esta:
-
-```text
-f------------------: /var/lib/aide/aide.db.new
-```
-
-Con las exclusiones aplicadas desde el principio (validado en VM), el primer check sale con 0 añadidas, 1 eliminada y unas pocas cambiadas, sin ninguna ruta de las excluidas. La eliminada es la misma de arriba: `aide --init` retrata a medias el `aide.db.new` que está escribiendo, el `mv` lo quita de encima y el check lo reporta. Tras regenerar (abajo), el check inmediato tampoco es limpio del todo: los timers de `apt` dejan stamps (`/var/lib/apt/periodic`, `daily_lock`, `/run/unattended-upgrades.lock`); es ruido operativo, no fallo de las exclusiones. Cualquier otra ruta, sobre todo en `/etc`, `/usr` o `/boot`, se revisa antes de regenerar, porque una base nueva sella como bueno lo que haya.
-
-##### Regenerar el baseline tras el primer check
-
-```bash
-sudo aideinit -y -f
-sudo aide --config /etc/aide/aide.conf --check
-```
-
-`-y` sobrescribe un `aide.db.new` previo y `-f` lo copia sobre `aide.db`. `aideinit`, el envoltorio de Debian, ejecuta AIDE como `_aide`, igual que el check diario, y registra en `/var/log/aide/aideinit.log`.
-
-```text
--rw-------  1 root  root  11094453 oct 17 10:15 aide.db
--rw-------  1 _aide _aide 11094453 oct 17 10:15 aide.db.new
-```
-
-Quedan los dos archivos iguales, y `aide.db` pasa a root porque `aideinit` lo copia como root (con aide 0.19.1-2+deb13u5, en un VPS de Contabo, quedó de `_aide`; en ambos casos el check diario lo lee). El check diario lo lee igual gracias a `CAP_DAC_READ_SEARCH` y, con `COPYNEWDB=no`, nunca lo escribe. Desde aquí, toda diferencia es un cambio real.
-
-Para probar un cambio sin esperar al check diario, `sudo systemctl start dailyaidecheck.service` lo lanza a mano. La unidad trae `StartLimitBurst=1` en 2 horas: un segundo arranque en ese plazo falla con `start-limit-hit` (se limpia con `sudo systemctl reset-failed dailyaidecheck.service`).
-
-##### Programación del check diario automático
-
-Lo lanza `dailyaidecheck.timer`, habilitado por el paquete. El `/etc/cron.daily/dailyaidecheck` termina sin hacer nada en sistemas con systemd, para no duplicar el check:
-
-```bash
-systemctl list-timers dailyaidecheck.timer
-```
-
-Debe aparecer la próxima ejecución:
-
-```text
-Sun 2026-10-18 02:15:07 -05       16h -                                      - dailyaidecheck.timer         dailyaidecheck.service
-```
-
-El timer está a las 01:50 con `RandomizedDelaySec=2h` y `Persistent=true`, así que la hora varía y un servidor apagado lo ejecuta al arrancar. `CRON_DAILY_RUN` viene comentada y vale `yes`; solo se descomenta para desactivar el check.
-
-El servicio corre como `_aide`, con `COMMAND=update` y `COPYNEWDB=no`: compara contra `aide.db`, deja `aide.db.new` y escribe el informe completo en `/var/log/aide/aide.log`, rotado cada día; en el journal solo constan el inicio y el final de cada ejecución. `QUIETREPORTS=yes` limita el correo a los días con diferencias o errores; un informe diario que casi siempre dice «sin cambios» se deja de leer:
-
-```bash
-sudo sed -i 's|^#\?QUIETREPORTS=.*|QUIETREPORTS=yes|' /etc/default/aide
-grep -n '^QUIETREPORTS' /etc/default/aide
-```
-
-```text
-21:QUIETREPORTS=yes
-```
-
-`^#\?` cubre la línea comentada y la ya descomentada, y no hace falta reiniciar nada.
-
-##### Envío del informe por correo
-
-El envoltorio de `aide-common` solo llama a `mail` corriendo como root o desde cron: el servicio systemd corre como `_aide` y, sin ajustar nada, el informe no sale — en el journal queda `WARN: it is not possible to use mail(1) unless aide is run as root or as non-root with added capabilities` y el reporte solo existe en `/var/log/aide/aide.log`. Dos ajustes lo ponen en marcha (validado en VM con Gmail como relay). Se aplican después de la sección 20: el grupo `msmtp` lo crea la instalación de msmtp, y una unidad con `SupplementaryGroups` de un grupo inexistente no arranca:
-
-```bash
-# 1. Que el envoltorio use mail(1) sin comprobar el uid
-grep -q '^MAILCMD=' /etc/default/aide || sudo tee -a /etc/default/aide >/dev/null <<'EOF'
-
-# Enviar el informe con mail(1) aunque el servicio corre como _aide
-MAILCMD="/usr/bin/mail"
+sudo install -m 0755 -o root -g root /dev/stdin /usr/local/sbin/aide-persistencia <<'EOF'
+#!/bin/sh
+# Check de AIDE sobre los puntos de persistencia (14.3); correo solo si hay diferencias o error
+set -u
+CONF=/etc/aide/persistencia.conf
+DB=/var/lib/aide/persistencia.db
+SALIDA=$(aide --config "$CONF" --check 2>&1); RC=$?
+[ "$RC" -eq 0 ] && exit 0
+{ echo "Huella de la base: $(sha256sum "$DB" | cut -d' ' -f1)"; echo; printf '%s\n' "$SALIDA"; } \
+  | mail -s "[AIDE] $(hostname -s): código $RC" root
 EOF
 
-# 2. Grupo suplementario para el servicio: msmtp comprueba que puede leer
-#    /etc/msmtprc con el uid real del proceso — ignora la CAP_DAC_READ_SEARCH
-#    de la unidad — y sin el grupo no encuentra la cuenta y falla con exit 78
-sudo install -d -m 0755 /etc/systemd/system/dailyaidecheck.service.d
-printf '[Service]\nSupplementaryGroups=msmtp\n' \
-  | sudo install -m 0644 -o root -g root /dev/stdin \
-      /etc/systemd/system/dailyaidecheck.service.d/grupo-msmtp.conf
+sudo install -m 0644 -o root -g root /dev/stdin /etc/systemd/system/aide-persistencia.service <<'EOF'
+[Unit]
+Description=AIDE sobre los puntos de persistencia (14.3)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/aide-persistencia
+Nice=10
+IOSchedulingClass=idle
+EOF
+
+sudo install -m 0644 -o root -g root /dev/stdin /etc/systemd/system/aide-persistencia.timer <<'EOF'
+[Unit]
+Description=AIDE diario sobre los puntos de persistencia
+
+[Timer]
+OnCalendar=*-*-* 05:30
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
 sudo systemctl daemon-reload
+sudo systemctl enable --now aide-persistencia.timer
+sudo systemctl start aide-persistencia.service   # primer check: sin correo si no hay diferencias
 ```
 
-La plantilla de `/etc/msmtprc` (20.4) trae además, desde la v1.2, `allow_from_override off`, que fija el remitente del sobre en el `from` de la cuenta aunque el programa que llama proponga otro a partir del usuario que envía, aquí `_aide`. Con `bsd-mailx` como cliente `mail` (20.7), el informe sale como `_aide` y llega con ese `from` (validado en un VPS de Contabo el 2026-11-19).
-
-El destinatario es `root`, que `/etc/msmtp/aliases` traduce a `${MIDESTINO}` (20.6), y el correo empieza a salir cuando la sección 20 esté configurada; hasta entonces, y ante cualquier fallo posterior, el reporte completo sigue en `/var/log/aide/aide.log`. El envío queda registrado con `smtpstatus=250` en `journalctl -t msmtp` (20.9).
+Códigos de salida de AIDE: 0 sin diferencias; de 1 a 7, diferencias (suma de añadidas, eliminadas y cambiadas); 14 o más, error. El correo lleva el código en el asunto y sale cuando la sección 20 está configurada. `/etc/aide/persistencia.conf` y el script quedan dentro del alcance: si alguien los cambia, el informe siguiente lo muestra.
 
 ##### Mantenimiento tras cambios legítimos
 
-Tras actualizar paquetes, cambiar la configuración o instalar software, el siguiente check muestra diferencias. Validadas, se regenera la base:
+Una actualización que toca `/etc` o `/boot` (un kernel nuevo, un conffile) o un cambio de configuración propio aparece en el informe del día siguiente. Revisado, se actualiza la base y se guarda la huella nueva:
 
 ```bash
-sudo aideinit -y -f
+sudo aide --config /etc/aide/persistencia.conf --update
+sudo mv /var/lib/aide/persistencia.db.new /var/lib/aide/persistencia.db
+sudo sha256sum /var/lib/aide/persistencia.db
 ```
 
-Se guarda además una copia de la base fuera del servidor o en un medio de solo lectura: un atacante con root puede alterar binarios y base a la vez.
+La base nueva sella como bueno todo lo que haya, también un cambio no autorizado: se actualiza solo después de leer el informe. Si la huella de un informe no coincide con la última guardada, no se actualiza nada y se trata como incidente.
 
 #### 14.4 Revisión periódica de logs y registros
 
@@ -3131,7 +3113,7 @@ Descarga todo perfil cargado cuyo archivo desapareció y excluye los dinámicos 
 
 Al terminar el despliegue base, UFW y el firewall del proveedor admiten solo SSH. La restricción de los puertos web a un proxy de borde se aplica después, con la sección 17 del manual de Caddy. La Etapa IV mantiene este estado en el tiempo.
 
-Antes de pasar a la Etapa IV se revisa el check de AIDE y se regenera la base (14.3, «Mantenimiento tras cambios legítimos»): los paquetes de 14.4, 14.5 y 15.2 se instalaron después de crearla y aparecen como cientos de entradas añadidas.
+Si se usa AIDE, antes de pasar a la Etapa IV se revisa su informe y se actualiza la base (14.3, «Mantenimiento tras cambios legítimos»): lo instalado en 14.4, 14.5 y 15.2 dejó cambios en `/etc` después de crearla.
 
 ---
 
@@ -3337,18 +3319,16 @@ diff <(grep -vE '^\s*#|^\s*$' /etc/pam.d/common-auth.faillock) \
 
 Si hay diferencias, se corrige según la ATENCIÓN de §9.3.3 y se repiten sus pruebas.
 
-**Rehacer la base de AIDE, después del reinicio.** El point release recompila binarios contra la `glibc` nueva, cambian sus hashes y la base de §14.3 queda desfasada: sin rehacerla, el informe trae miles de diferencias y se deja de leer.
+**Actualizar la base de AIDE, después del reinicio (si se usa).** El point release cambia el kernel en `/boot` y conffiles en `/etc`, y el informe de §14.3 los muestra. Los binarios de `/usr` los verifica `debsums`.
 
 ```bash
 sudo debsums -c                                       # 1. confirmar que nada quedó inconsistente
-sudo aideinit -y -f                                   # 2. nueva base de AIDE (§14.3)
+sudo aide --config /etc/aide/persistencia.conf --update   # 2. revisar el informe
+sudo mv /var/lib/aide/persistencia.db.new /var/lib/aide/persistencia.db
+sudo sha256sum /var/lib/aide/persistencia.db          # 3. guardar la huella nueva fuera del servidor
 ```
 
-`debsums -c` va primero, porque una base nueva sobre un sistema alterado sella el compromiso. Y todo después del reinicio, nunca con el sistema a medio actualizar. Al día siguiente:
-
-```bash
-sudo aide --check | tail -20
-```
+`debsums -c` va primero, porque una base nueva sobre un sistema alterado sella el compromiso. Y todo después del reinicio, nunca con el sistema a medio actualizar. Al día siguiente, el check de `aide-persistencia` no debe enviar correo.
 
 **Revisar el anuncio.** En <https://www.debian.org/News/>, buscar los paquetes del manual (`openssh`, `sudo`, `auditd`, `chrony`, `fail2ban`, `apparmor`, `msmtp`) por si cambió su comportamiento:
 
@@ -3626,7 +3606,7 @@ sudo journalctl --verify
 - Una fecha sin hora es las 00:00: `--until "2026-09-26"` excluye ese día; para incluirlo, `--until "2026-09-26 23:59:59"`.
 - Los meses siguen el locale (7.4): con `es_PE.UTF-8`, septiembre es `set`. Para scripts, `-o short-iso`.
 - En un servidor recién desplegado, `-b -p err` solo debe mostrar entradas conocidas: el error de `systemd-ssh-generator` (2.5.2) hasta el siguiente arranque, y los fallos de autenticación de las pruebas de faillock (9.3.3) o de una conexión con demasiadas llaves (10.4) (`3 incorrect password attempts`, `a password is required`, `maximum authentication attempts exceeded`). Con dhcpcd en una red sin DHCPv6 aparece además, en cada arranque, `dhcpcd[...]: <interfaz>: failed to request DHCPv6 information`, que es inofensivo. Cualquier otra merece atención.
-- Durante un recorrido intensivo del disco, como el de AIDE (14.3), puede salir `auditd: Error receiving audit netlink packet (No buffer space available)`: el kernel no pudo encolar más eventos en el búfer de recepción del socket netlink de `auditd` ante una ráfaga. Es un mecanismo distinto del contador `lost` (desbordes del `backlog_limit`) y del `backlog` momentáneo; si después `auditctl -s` sigue mostrando `lost 0`, como se observó, no se perdió ningún evento. No se reprodujo en cuatro recorridos de AIDE seguidos; si se repite fuera de esos momentos, se revisa `-b 8192` (14.1).
+- Durante un recorrido intensivo del disco, como el de `debsums` (14.2) o un respaldo, puede salir `auditd: Error receiving audit netlink packet (No buffer space available)`: el kernel no pudo encolar más eventos en el búfer de recepción del socket netlink de `auditd` ante una ráfaga. Es un mecanismo distinto del contador `lost` (desbordes del `backlog_limit`) y del `backlog` momentáneo; si después `auditctl -s` sigue mostrando `lost 0`, como se observó, no se perdió ningún evento. No se reprodujo en cuatro recorridos de AIDE seguidos; si se repite fuera de esos momentos, se revisa `-b 8192` (14.1).
 - Con el usuario en `adm` (9.2), `journalctl` lee todo sin `sudo`. Los ejemplos usan `sudo` para no depender de eso; la excepción de 9.3.1 evita que se dupliquen en `/var/log/sudo-io/`.
 
 > **Nota:** `--verify` comprueba la estructura de los archivos, no que nadie los haya alterado. Para eso existe Forward Secure Sealing: `journalctl --setup-keys` genera una clave de sellado, que queda en el servidor, y una de verificación, que se guarda fuera, y `journalctl --verify --verify-key=<clave>` comprueba los sellos. `Seal=yes` es el valor por defecto, pero sin claves no hace nada. No se configura en el manual base (To-do).
@@ -3807,6 +3787,8 @@ sed 's#| /usr/sbin/sendmail -t#| cat#' /tmp/plantilla-etc-cron.hourly-server-che
 ```
 
 El primer comando debe listar `server-check`, y solo con `sudo`, porque el script es 0700. El tercero es una prueba en seco que cambia el envío por la pantalla; en un servidor sano no imprime nada. Los servicios críticos se adaptan al rol (`postfix` y `dovecot`, `nginx` o `apache2`). El correo a root llega fuera con la sección 20.
+
+El reinicio pendiente solo se avisa cuando `/run/reboot-required` tiene `DIAS_REINICIO` días o más, ocho en la plantilla. Un servidor que reinicia solo (16.4) o en una ventana semanal ya tiene quien aplique el reinicio, y avisar cada hora mientras espera solo produce correo que se deja de leer: un kernel instalado un lunes daba más de cien avisos hasta el viernes. El aviso queda para lo que importa, que la ventana pasó y el reinicio no se hizo. Si el servidor se reinicia a mano, `DIAS_REINICIO` se baja a 1 o 2.
 
 #### 19.3 Estado de servicios críticos
 
@@ -3993,7 +3975,7 @@ Debe devolver `/usr/bin/bsd-mailx` (validado en un VPS de Contabo el 2026-11-19)
 
 #### 20.8 Grupo `msmtp` para el usuario administrativo
 
-Permite enviar correo de prueba sin `sudo`. El grupo da lectura de `/etc/msmtprc` y `/etc/msmtp/password`, y msmtp exige verificarla con el uid real del proceso: una capacidad como la `CAP_DAC_READ_SEARCH` de alguna unidad no le basta, y sin acceso de grupo falla con `no se encuentra la cuenta default` y exit 78 (tabla de 20.9). El servicio de AIDE lo recibe como grupo suplementario, sin pasar por este paso (14.3).
+Permite enviar correo de prueba sin `sudo`. El grupo da lectura de `/etc/msmtprc` y `/etc/msmtp/password`, y msmtp exige verificarla con el uid real del proceso: una capacidad como la `CAP_DAC_READ_SEARCH` de alguna unidad no le basta, y sin acceso de grupo falla con `no se encuentra la cuenta default` y exit 78 (tabla de 20.9).
 
 ```bash
 sudo usermod -aG msmtp "${MIUSUARIO:?}"
@@ -4230,15 +4212,7 @@ sudo borg key export --paper "/var/backups/borg/${MIHOST:?}"
 
 ##### 21.3.3 Exclusiones en AIDE
 
-El repositorio, la caché y el estado de Borg cambian con cada respaldo y llenarían el informe diario de AIDE (14.3):
-
-```bash
-printf '%s\n' '!/var/backups/borg' '!/root/\.cache/borg' '!/root/\.config/borg' \
-  | sudo install -m 0644 -o root -g root /dev/stdin /etc/aide/aide.conf.d/70_local_backups
-sudo aide --config /etc/aide/aide.conf --config-check && echo "✓ configuración válida"
-```
-
-Tras el primer respaldo se regenera la base (`sudo aideinit -y -f`).
+Ninguna. El repositorio, la caché y el estado de Borg (`/var/backups/borg`, `/root/.cache/borg` y `/root/.config/borg`) quedan fuera del alcance de AIDE (14.3), que vigila solo los puntos de persistencia.
 
 ##### 21.3.4 Primer respaldo del grupo `s.o.`
 
@@ -4283,7 +4257,7 @@ aviso_fallo() {
 }
 trap 'aviso_fallo $LINENO' ERR
 
-# Listas de paquetes (21.2.1): se reescriben solo si cambian, para no ensuciar AIDE
+# Listas de paquetes (21.2.1): se reescriben solo si cambian, para no generar cambios vacíos
 lista() {
     local destino=$1 tmp; shift
     tmp=$(mktemp)
@@ -4322,7 +4296,7 @@ EOF
 sudo bash -n /usr/local/sbin/borg-backup.sh && echo "✓ sintaxis"
 ```
 
-- Las listas de paquetes se regeneran en cada ejecución, pero el archivo solo se reescribe si cambió: AIDE vigila `/root` y, de lo contrario, marcaría cambios cada día.
+- Las listas de paquetes se regeneran en cada ejecución, pero el archivo solo se reescribe si cambió: así su fecha marca el último cambio real de paquetes.
 - `borg create` termina con código 1 cuando solo hubo avisos, como un log que cambió mientras se leía; tratarlo como fallo enviaría alertas falsas cada noche. Los códigos 2 o mayores sí son fallos.
 - Ante cualquier fallo, `trap ERR` envía un correo a root (20) con el grupo y la línea.
 - `borg prune` filtra por el prefijo del grupo, así que cada grupo conserva su propia retención (7 diarios, 4 semanales y 6 mensuales en `s.o`, unos 17 archivos) sin tocar los archivos de los demás grupos.
@@ -4422,10 +4396,9 @@ sudo grep '^AllowUsers' /etc/ssh/sshd_config.d/01-hardening.conf
 sudo sshd -t && sudo systemctl reload ssh
 
 sudo -u "${MIRESPALDOS}" find /var/backups/borg -type f ! -readable | wc -l   # 0
-sudo aideinit -y -f
 ```
 
-El `find` cuenta los archivos que la cuenta no puede leer y debe dar 0. La base de AIDE se regenera porque cambiaron `/etc/passwd`, `/etc/group`, la configuración de SSH y el script.
+El `find` cuenta los archivos que la cuenta no puede leer y debe dar 0. Si se usa AIDE, su próximo informe muestra `/etc/passwd`, `/etc/group`, la configuración de SSH y el script; revisado, se actualiza la base (14.3).
 
 ##### 21.3.7 Copia en el servidor de respaldos
 
@@ -4675,7 +4648,7 @@ d=$((arranque - alarma))
 
 for _ in $(seq 1 120); do   # hasta 60 min
     ocupado=0
-    for u in apt-daily.service apt-daily-upgrade.service dailyaidecheck.service; do
+    for u in apt-daily.service apt-daily-upgrade.service aide-persistencia.service; do
         systemctl is-active --quiet "$u" && ocupado=1
     done
     [ "$ocupado" -eq 0 ] && break
@@ -4736,7 +4709,6 @@ echo "${MIDISCO} UUID=${MIUUID} none luks,noauto" | sudo tee -a /etc/crypttab
 echo "/dev/mapper/${MIDISCO} /mnt/${MIDISCO} btrfs noauto,noatime 0 0" | sudo tee -a /etc/fstab
 sudo systemctl daemon-reload
 sudo cryptsetup luksHeaderBackup "${MIDISPOSITIVO}" --header-backup-file "/mnt/backups/luks-${MIDISCO}.img"
-printf '%s\n' "!/mnt/${MIDISCO}" | sudo tee -a /etc/aide/aide.conf.d/70_local_backups
 ```
 
 La contraseña de LUKS se guarda en el gestor de contraseñas y no en el servidor de respaldos. `noauto` evita que el arranque se detenga a pedirla cuando el disco no está conectado. Sin la cabecera de LUKS el disco es irrecuperable, de ahí su respaldo.
@@ -5162,7 +5134,7 @@ Si AppArmor, AIDE o auditd señalan algo tras el arranque:
 
 ```bash
 sudo aa-status
-sudo aide --config /etc/aide/aide.conf --check
+sudo aide --config /etc/aide/persistencia.conf --check   # si se usa AIDE (14.3)
 sudo grep -h 'apparmor="DENIED"' /var/log/audit/audit.log* | tail -20   # con auditd activo (15.3)
 sudo journalctl -k | grep 'apparmor="DENIED"' | tail -20                # sin auditd
 ```
@@ -5253,6 +5225,8 @@ Las direcciones son las del campo `Homepage` de cada paquete (`apt-cache show PA
 
 ## Historial de cambios
 
+- [0.14] – 2026-11-27
+  - La plantilla `server-check` pasa a v1.2 (19.2): el reinicio pendiente solo se avisa cuando `/run/reboot-required` tiene `DIAS_REINICIO` días o más (ocho por defecto), y no cada hora desde que se instala el paquete. En un servidor con reinicio semanal, el kernel del 2026-11-23 produjo 110 avisos idénticos hasta el viernes.
 - [0.13] – 2026-11-26
   - Actualización de Debian 13.7 a 13.8.
   - Pasos idempotentes: los respaldos `.ori` de 7.2 y 8.1 se hacen solo la primera vez, `52unattended-upgrades-local` se crea con `install` y lo que añaden 16.3, 16.4 y el correo de AIDE (14.3) solo se escribe si falta.
@@ -5318,7 +5292,7 @@ Las direcciones son las del campo `Homepage` de cada paquete (`apt-cache show PA
 - Verificar en entorno propio las órdenes de `az` de [`proveedores/azure.md`](proveedores/azure.md). Están tomadas de la referencia de la CLI de Azure y no de una corrida completa
 - Verificar en entorno propio las dos órdenes de [`proveedores/hostinger.md`](proveedores/hostinger.md) que no se han ejecutado contra la API de Hostinger: el alta de una regla con origen abierto y el borrado de una regla por su identificador
 - Documentar el filtrado de puertos publicados por contenedores en el propio host, para servidores sin firewall de proveedor (11.6.1)
-- Verificar sobre un servidor con contenedores la exclusión de AIDE de §14.3 y revisar el primer reporte diario posterior
+- Validar en VM el enfoque de puntos de persistencia de §14.1 y §14.3: carga de `98-persistencia.rules` (también la vigilancia de `/etc/ld.so.preload` sin que exista), el resumen diario con `ausearch --format text`, la configuración `persistencia.conf`, su primer check y el ruido de `/etc` tras una semana de actualizaciones
 - Diseñar una arquitectura de respaldo 3-2-1, donde 2 sea una unidad de almacenamiento adicional cifrada y conectada al servidor para ejecutar respaldos periódicos; y 3 sea Borg en un repo externo al servidor
 - Auditar los servidores desplegados con versiones ≤ 0.9 de este manual (p. ej. `maracuya` y `arandano`): en el layout anterior de §9.3.3 las líneas de faillock iban debajo del bloque gestionado y `pam_deny` abortaba la pila antes del `preauth`, de modo que `pam_faillock` nunca contaba fallos. Se corrige aplicando la sección tal como está ahora
 
