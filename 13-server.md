@@ -3964,14 +3964,15 @@ El `grep` evita duplicar la línea. El archivo local lo crea vacío el paquete y
 
 #### 20.7 Cliente `mail` (`bsd-mailx`)
 
-`bsd-mailx` no necesita configuración: entrega el mensaje a `/usr/sbin/sendmail` con los destinatarios como argumentos, y msmtp traduce `root` con los aliases de 20.6. No se crea `/etc/mail.rc`; si quedó uno de `mailutils`, con su sintaxis propia, se retira:
+`bsd-mailx` no necesita configuración: entrega el mensaje a `/usr/sbin/sendmail` con los destinatarios como argumentos, y msmtp traduce `root` con los aliases de 20.6. `/etc/mail.rc` es un conffile del propio `bsd-mailx` y no se toca: sin él, `debsums -ac` (14.2) avisa `missing file /etc/mail.rc (from bsd-mailx package)`. Si falta, por ejemplo porque se siguió la v0.14 de este manual, que lo borraba, se restaura:
 
 ```bash
-sudo rm -f /etc/mail.rc
+dpkg -S /etc/mail.rc     # debe responder bsd-mailx: /etc/mail.rc
+[ -f /etc/mail.rc ] || sudo apt-get install -y --reinstall -o Dpkg::Options::=--force-confmiss bsd-mailx
 readlink -f /usr/bin/mail
 ```
 
-Debe devolver `/usr/bin/bsd-mailx` (validado en un VPS de Contabo el 2026-11-19).
+`readlink` debe devolver `/usr/bin/bsd-mailx` (validado en un VPS de Contabo el 2026-11-19; la restauración, en un servidor físico el 2026-12-17).
 
 #### 20.8 Grupo `msmtp` para el usuario administrativo
 
@@ -5225,6 +5226,8 @@ Las direcciones son las del campo `Homepage` de cada paquete (`apt-cache show PA
 
 ## Historial de cambios
 
+- [0.15] – 2026-12-17
+  - 20.7 ya no borra `/etc/mail.rc`, que es un conffile de `bsd-mailx` y no un resto de `mailutils`: borrarlo hacía que `debsums -ac` lo diera por ausente. Se añade cómo restaurarlo en los servidores desplegados con la v0.14.
 - [0.14] – 2026-11-27
   - La plantilla `server-check` pasa a v1.2 (19.2): el reinicio pendiente solo se avisa cuando `/run/reboot-required` tiene `DIAS_REINICIO` días o más (ocho por defecto), y no cada hora desde que se instala el paquete. En un servidor con reinicio semanal, el kernel del 2026-11-23 produjo 110 avisos idénticos hasta el viernes.
 - [0.13] – 2026-11-26
