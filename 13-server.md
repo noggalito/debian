@@ -4149,6 +4149,8 @@ El grupo `s.o.` contiene:
 | `/usr/local` | Los scripts propios, como el de respaldo |
 | `/var/spool/cron` | Los crontabs, si un rol los añade |
 | `/var/log` | Valor forense (`audit`, `sudo-io`, `aide`, `apt`); se excluye `/var/log/journal`, que tiene su propia retención (18.1.1) y es diagnóstico, no datos |
+| `/srv` | Los datos que el servidor sirve y que no viven en una base de datos ni en el repositorio propio de un rol, como un repositorio de paquetes publicado por el proxy web. En un servidor base está vacío y no cuesta nada |
+| `/var/lib/<servidor-respaldos>` | La llave autorizada de la cuenta de solo lectura de 21.3.6, cuyo directorio no está en `/home`. Entra en el grupo al crear la cuenta |
 
 No se respalda lo que reinstalan los paquetes (`/usr`, `/bin`, `/sbin`, `/lib`, `/boot`), lo transitorio (`/var/cache`, `/var/tmp`, `/tmp`), el propio repositorio en `/var/backups/borg`, ni `/var/lib/cloud` en imágenes cloud, que guarda en claro la contraseña inicial del aprovisionamiento (5.1). Las bases de datos no se respaldan en bruto: se vuelcan con su herramienta (`pg_dump`, `mariabackup`, `mongodump`) y se respalda el volcado. En el despliegue de referencia, `s.o.` ocupó 65 MB, que quedaron en 3,3 MB comprimidos y deduplicados.
 
@@ -4237,7 +4239,7 @@ sudo BORG_PASSCOMMAND="cat /root/.borg-passphrase" borg create \
     --exclude /root/.borg-passphrase \
     --exclude /var/log/journal \
     "/var/backups/borg/${MIHOST:?}::${MIHOST}-${MIGRUPO:?}-$(date +%Y-%m-%dT%H%M%S)" \
-    /etc /root /home /usr/local /var/spool/cron /var/log
+    /etc /root /home /usr/local /var/spool/cron /var/log /srv
 ```
 
 El nombre del archivo lleva el host, el grupo y la fecha, para que la retención (21.3.5) pueda filtrar por grupo. `--stats` muestra el tamaño original, el comprimido y el deduplicado.
@@ -4278,7 +4280,7 @@ case "$GRUPO" in
     s.o)
         lista /root/paquetes-manual.txt apt-mark showmanual
         lista /root/paquetes-completo.txt dpkg --get-selections
-        RUTAS=(/etc /root /home /usr/local /var/spool/cron /var/log)
+        RUTAS=(/etc /root /home /usr/local /var/spool/cron /var/log /srv)
         EXCLUIR=(--exclude /root/.cache --exclude /root/.borg-passphrase --exclude /var/log/journal)
         RETENCION=(--keep-daily=7 --keep-weekly=4 --keep-monthly=6)
         ;;
@@ -4405,6 +4407,13 @@ echo "-w /var/lib/${MIRESPALDOS:?}/.ssh/ -p wa -k ssh" \
 sudo grep -q "^/var/lib/${MIRESPALDOS}/" /etc/aide/persistencia.conf \
   || sudo sed -i "s|^/var/spool/cron .*|&\n/var/lib/${MIRESPALDOS}/\\\\.ssh    Persist|" /etc/aide/persistencia.conf
 sudo aide --config /etc/aide/persistencia.conf --config-check && echo "✓ configuración válida"
+```
+
+La llave autorizada tampoco entra en el grupo `s.o.` (21.2), que respalda `/home` pero no `/var/lib`. Sin ella, al restaurar el servidor la copia del servidor de respaldos deja de funcionar hasta repetir este bloque. Se agrega el directorio de la cuenta a las rutas del script de 21.3.5; la orden no hace nada si ya está:
+
+```bash
+sudo sed -i "s|/var/log /srv)|/var/log /srv /var/lib/${MIRESPALDOS:?})|" /usr/local/sbin/borg-backup.sh
+sudo grep -n 'RUTAS=' /usr/local/sbin/borg-backup.sh
 ```
 
 Por último, la cuenta entra en `AllowUsers` (10.3) y se comprueba que lee el repositorio:
@@ -4820,15 +4829,28 @@ El resultado se anota en la bitácora del servidor.
 #### 21.6 Restauración del servidor desde cero
 
 1. Instalar Debian 13 con las etapas I y II, hasta tener SSH.
-2. Instalar borgbackup.
+2. Instalar borgbackup sin paquetes recomendados (21.3.1).
 3. Recuperar del gestor de contraseñas la passphrase y la clave exportada (21.3.2), y volver a crear `/root/.borg-passphrase` con el bloque de 21.3.2, porque no viaja en los respaldos.
 4. Copiar el repositorio del servidor desde `<servidor-respaldos>` o `<disco-externo>`, de `vigente/<host>` o de un snapshot de `anteriores/` (21.3.7), y listarlo: `borg list <repositorio>`. Si la clave del repositorio está dañada, importar la exportada con `borg key import --paper <repositorio>`.
-5. Restaurar las rutas del grupo `s.o.` (21.2) desde su archivo más reciente: `sudo borg extract <repositorio>::<host>-s.o-<fecha>`.
-6. Reinstalar paquetes: `sudo cat /root/paquetes-completo.txt | sudo dpkg --set-selections && sudo apt-get dselect-upgrade` (21.2.1).
-7. Restaurar los grupos del rol.
-8. Verificar los servicios.
+5. Extraer el archivo más reciente del grupo `s.o.` en un directorio de trabajo, nunca desde `/`. `borg extract` escribe en el directorio actual, y desde la raíz reescribiría el sistema recién instalado con el `fstab`, la red, el `machine-id` y las cuentas del servidor perdido:
+
+   ```bash
+   sudo install -d -m 700 /var/tmp/restauracion
+   cd /var/tmp/restauracion
+   sudo BORG_PASSCOMMAND="cat /root/.borg-passphrase" BORG_RELOCATED_REPO_ACCESS_IS_OK=yes \
+       borg extract --numeric-ids <repositorio>::<host>-s.o-<fecha>
+   ```
+
+6. Copiar desde ahí lo que no depende de la máquina: `/usr/local`, `/srv`, las listas de paquetes de `/root` y, de `/etc`, lo del endurecimiento y del rol (`ssh/sshd_config.d`, `ufw`, `fail2ban`, `audit/rules.d`, `apt/keyrings` y `apt/sources.list.d`, las unidades de `systemd/system` y la configuración de los servicios del rol). Se conservan los del sistema nuevo: `fstab`, `netplan`, `hostname` y `hosts` si cambia el nombre, `machine-id`, y `passwd`, `shadow` y `group`, cuyas cuentas se recrean a mano. `--numeric-ids` conserva los UID del servidor perdido; si el usuario administrativo tiene otro UID en el sistema nuevo, se corrige el dueño de lo copiado.
+7. Reinstalar paquetes: `sudo cat /root/paquetes-completo.txt | sudo dpkg --set-selections && sudo apt-get dselect-upgrade` (21.2.1).
+8. Restaurar los grupos del rol.
+9. Verificar los servicios.
 
 Este procedimiento se guarda donde siga accesible con el servidor caído (22.3.2).
+
+Un cambio de rol o de configuración no está a salvo hasta que entra en un archivo del grupo `s.o.` y ese archivo llega al servidor de respaldos y al disco externo. Después de un cambio grande, como los de un manual de rol, se lanza el respaldo a mano (`sudo systemctl start borg-backup@s.o.service`) antes de actualizar los discos.
+
+> Comprobado el 2026-12-21 en un simulacro de desastre de un servidor de Odoo, restaurado en una VM desde el disco externo: el grupo `s.o.` trajo la configuración del rol, y la cuenta de la VM tenía otro UID que la del servidor.
 
 ### 22. Documentación operativa
 
@@ -5251,6 +5273,9 @@ Las direcciones son las del campo `Homepage` de cada paquete (`apt-cache show PA
 
 ## Historial de cambios
 
+- [0.18] – 2026-12-21
+  - 21.6: el grupo `s.o.` se extrae en un directorio de trabajo y se copia por partes; desde `/` reescribía el sistema nuevo. Aviso para lanzar el respaldo antes de actualizar los discos tras un cambio grande. Comprobado en un simulacro de desastre del servidor de Odoo.
+  - 21.2, 21.3.4, 21.3.5 y 21.3.6: `/srv` y el directorio de la cuenta de copia entran en el grupo `s.o.`. En el simulacro, el repositorio de paquetes del servidor no estaba en ningún respaldo. En los servidores ya desplegados, el script de 21.3.5 se actualiza con la línea `RUTAS` nueva y se lanza un respaldo.
 - [0.17] – 2026-12-18
   - Lo aprendido al desplegar con la v0.15 un VPS de Contabo reinstalado, de la sección 1 a la 22: 9.3.3 reactiva los perfiles de faillock con `pam-auth-update --enable` tras restaurar `common-auth.ori`; 14.3 crea la base de AIDE después del script y las unidades, para que el primer check salga con código 0; 14.5 explica el warning FINT-4316; 17.1, el `NTP service: n/a` hasta el reinicio.
   - 21.3.6 vigila con auditd y AIDE la `.ssh` de la cuenta de copia, no duplica la cuenta en `AllowUsers` al repetirse y corre el `find` desde `/`; 21.2, 21.3.4 y 21.3.5 excluyen `/root/.borg-passphrase` de los respaldos, 21.6 la vuelve a crear y 21.5 lanza antes un respaldo si cambió un archivo de la prueba. En los servidores ya desplegados, el script de 21.3.5 se actualiza con la línea `EXCLUIR` nueva.
