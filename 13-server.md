@@ -1666,7 +1666,7 @@ auth	sufficient		pam_faillock.so authsucc
 
 <!-- markdownlint-enable MD010 -->
 
-Respecto de la pila de fábrica, `pam_unix` salta ahora dos líneas en vez de una (`pam-auth-update` renumera el salto) y gana `try_first_pass` por dejar de ser el primer módulo; ambas diferencias son inofensivas. Si la autenticación quedó rota, desde la shell de root se restaura la pila de fábrica con `cp /etc/pam.d/common-auth.ori /etc/pam.d/common-auth`. Para retirar el faillock de forma limpia, ya con todo funcionando:
+Respecto de la pila de fábrica, `pam_unix` salta ahora dos líneas en vez de una (`pam-auth-update` renumera el salto) y gana `try_first_pass` por dejar de ser el primer módulo; ambas diferencias son inofensivas. Si la autenticación quedó rota, desde la shell de root se restaura la pila de fábrica con `cp /etc/pam.d/common-auth.ori /etc/pam.d/common-auth`. La restauración deja los perfiles de faillock fuera de la selección de debconf (`libpam-runtime/profiles`), y un `pam-auth-update --force` posterior ya no los incluye: se reactivan con `sudo pam-auth-update --enable faillock-preauth faillock-post faillock-authsucc` y se repite la comprobación de la ATENCIÓN. Para retirar el faillock de forma limpia, ya con todo funcionando:
 
 ```bash
 sudo rm -f /usr/share/pam-configs/faillock-preauth /usr/share/pam-configs/faillock-post /usr/share/pam-configs/faillock-authsucc
@@ -2562,11 +2562,13 @@ sudo chmod +x /etc/grub.d/40_password
 **En Debian 13 (grub 2.12) `10_linux` ya no añade `--unrestricted` por su cuenta**: el comportamiento de Debian 11/12 desapareció (no existe la lógica en `10_linux` ni en `grub-mkconfig_lib`). Con `superusers` definido y sin el parche, GRUB exigiría la contraseña también para **arrancar**, lo que rompe los reinicios desatendidos. Se añade `--unrestricted` a las dos líneas `menuentry` de `10_linux`:
 
 ```bash
-sudo cp /etc/grub.d/10_linux /etc/grub.d/10_linux.ori
+[ -e /etc/grub.d/10_linux.ori ] || sudo install -m 0644 /etc/grub.d/10_linux /etc/grub.d/10_linux.ori
 sudo sed -i 's/\${CLASS} \\\$menuentry_id_option/\${CLASS} --unrestricted \\\$menuentry_id_option/g' /etc/grub.d/10_linux
 grep -n "unrestricted" /etc/grub.d/10_linux
 # Resultado esperado: 2 líneas con --unrestricted (kernel y simple)
 ```
+
+El original se guarda con `install -m 0644` y no con `cp`, porque `update-grub` ejecuta todo archivo ejecutable de `/etc/grub.d`: un `10_linux.ori` ejecutable añade al menú una segunda copia de cada entrada, sin `--unrestricted`, que pide la contraseña para arrancar (visto en un servidor físico el 2026-12-17). Si un despliegue anterior lo dejó ejecutable, se corrige con `sudo chmod -x /etc/grub.d/10_linux.ori` y se regenera.
 
 > El parche toca un archivo gestionado por el paquete: un upgrade de `grub-common` puede restaurar el original. Se re-aplica el `sed` y se regenera (o se protege con `dpkg-divert`). La comprobación tras cada upgrade de `grub-*` es el `grep -c` de abajo.
 
@@ -2575,6 +2577,8 @@ sudo update-grub
 sudo grep -c "unrestricted" /boot/grub/grub.cfg
 # Resultado esperado: al menos 3 (simple, kernel y recovery mode)
 sudo grep -nE 'superusers|password_pbkdf2' /boot/grub/grub.cfg
+sudo grep -E "^\s*menuentry .*gnulinux" /boot/grub/grub.cfg | grep -vc -- '--unrestricted'
+# Resultado esperado: 0 (ninguna entrada de Linux sin --unrestricted)
 ```
 
 Cada `menuentry` debe tener `--unrestricted` y las líneas de `superusers` deben estar presentes. Verificación con un reinicio: el arranque normal no pide nada; presionar `e` sobre una entrada pide usuario `admin` y la contraseña elegida.
@@ -2652,7 +2656,7 @@ sudo install -m 0640 -o root -g root /dev/stdin /etc/audit/rules.d/98-persistenc
 EOF
 ```
 
-Por cada cuenta administrativa se agrega su `.ssh`, porque `-w` no acepta comodines:
+Por cada cuenta administrativa se agrega su `.ssh`, porque `-w` no acepta comodines; las cuentas de servicio con llave, como la de 21.3.6, se agregan al crearlas:
 
 ```bash
 echo "-w /home/${MIUSUARIO:?}/.ssh/ -p wa -k ssh" \
@@ -2813,20 +2817,10 @@ sudo aide --config /etc/aide/persistencia.conf --config-check && echo "✓ confi
 - `/etc` completo: configuración, unidades de systemd, cron, PAM, sudoers, módulos y repositorios. Incluye `sshd_config` y los `common-*` de PAM, que `debsums` no ve (14.2).
 - `/boot`: kernel, initramfs y cargador.
 - `/usr/local`: lo que se instala fuera de los paquetes.
-- Las `.ssh` de root y de las cuentas en `/home`.
+- Las `.ssh` de root y de las cuentas en `/home`; las de las cuentas de servicio con llave, que viven fuera de `/home`, se agregan al crearlas (21.3.6).
 - `/var/spool/cron`: las crontabs de usuario.
 
 Si la red usa DHCP y el cliente reescribe `/etc/resolv.conf`, se agrega `!/etc/resolv\.conf$`; `auditd` lo sigue vigilando con la clave `red`. Los directorios de datos de cada rol (contenedores, respaldos, bases de datos) quedan fuera del alcance y no necesitan exclusiones.
-
-##### Base inicial y huella
-
-```bash
-sudo aide --config /etc/aide/persistencia.conf --init
-sudo mv /var/lib/aide/persistencia.db.new /var/lib/aide/persistencia.db
-sudo sha256sum /var/lib/aide/persistencia.db
-```
-
-La huella se guarda fuera del servidor, en el gestor de contraseñas o en la bitácora del equipo. La base tarda segundos.
 
 ##### Check diario
 
@@ -2868,8 +2862,20 @@ WantedBy=timers.target
 EOF
 sudo systemctl daemon-reload
 sudo systemctl enable --now aide-persistencia.timer
-sudo systemctl start aide-persistencia.service   # primer check: sin correo si no hay diferencias
 ```
+
+##### Base inicial y huella
+
+La base se crea después del script y las unidades, que quedan dentro del alcance (`/usr/local` y `/etc`): creada antes, el primer check sale con código 1 y los lista como añadidos.
+
+```bash
+sudo aide --config /etc/aide/persistencia.conf --init
+sudo mv /var/lib/aide/persistencia.db.new /var/lib/aide/persistencia.db
+sudo sha256sum /var/lib/aide/persistencia.db
+sudo systemctl start aide-persistencia.service   # primer check: código 0 y sin correo
+```
+
+La huella se guarda fuera del servidor, en el gestor de contraseñas o en la bitácora del equipo. La base tarda segundos.
 
 Códigos de salida de AIDE: 0 sin diferencias; de 1 a 7, diferencias (suma de añadidas, eliminadas y cambiadas); 14 o más, error. El correo lleva el código en el asunto y sale cuando la sección 20 está configurada. `/etc/aide/persistencia.conf` y el script quedan dentro del alcance: si alguien los cambia, el informe siguiente lo muestra.
 
@@ -2931,12 +2937,13 @@ sudo apt install -y lynis
 sudo lynis audit system
 ```
 
-`Hardening index` va de 0 a 100. El índice y el número de sugerencias varían entre despliegues: con el manual aplicado hasta 14.4 se obtuvieron `Great, no warnings`, índice 81 y 29 sugerencias, y hasta la sección 15, también sin warnings, 79 y 30. La puntuación no es un objetivo; conviene saber qué sugerencias no se persiguen.
+`Hardening index` va de 0 a 100. El índice y el número de sugerencias varían entre despliegues: con el manual aplicado hasta 14.4 se obtuvieron `Great, no warnings`, índice 81 y 29 sugerencias, y hasta la sección 15, también sin warnings, 79 y 30. En un VPS de Contabo (2026-12-18), hasta la sección 15: índice 81, 30 sugerencias y el warning FINT-4316, que se explica abajo. La puntuación no es un objetivo; conviene saber qué sugerencias no se persiguen.
 
 No aplican, porque el manual ya lo cubre o lynis lo lee mal:
 
 - SSH-7408 sobre `AllowTcpForwarding`, `X11Forwarding` y `AllowAgentForwarding`: `DisableForwarding yes` (10.4) prevalece sobre todas.
 - FINT-4402, SHA256 o SHA512 en AIDE: `Checksums = H` los incluye.
+- FINT-4316, warning por falta de la base de AIDE: lynis busca `/var/lib/aide/aide.db`, la de la configuración general, y no la de los puntos de persistencia (14.3). Se puede omitir con `skip-test=FINT-4316` en `/etc/lynis/custom.prf`.
 - KRNL-5788, falta `/vmlinuz`: las imágenes cloud traen `do_symlinks = no`; los kernels están en `/boot`.
 - HRDN-7222, compilador instalado: suele ser `as`, de `binutils`, llegado como dependencia; `dpkg -S /usr/bin/as` dice de dónde.
 - "Non-native binary formats": el `binfmt` de `python3.13` para los `.pyc`.
@@ -3381,7 +3388,7 @@ sudo systemctl status chrony --no-pager
 timedatectl
 ```
 
-`NTP service: active` corresponde ahora a chrony.
+`NTP service: active` corresponde ahora a chrony. Si muestra `n/a`, `timedatectl` sigue buscando a timesyncd; en un VPS de Contabo (2026-12-18) pasó a `active` con el siguiente reinicio.
 
 #### 17.2 Configuración de servidores NTP
 
@@ -4137,7 +4144,7 @@ El grupo `s.o.` contiene:
 | Ruta | Motivo |
 | --- | --- |
 | `/etc` | Toda la configuración del despliegue, incluidas las claves de host de SSH, las reglas de UFW, la credencial del relay (20.5) y los respaldos `.ori` |
-| `/root` | Las listas de paquetes (21.2.1); se excluye `/root/.cache`, donde Borg guarda su caché |
+| `/root` | Las listas de paquetes (21.2.1); se excluyen `/root/.cache`, donde Borg guarda su caché, y `/root/.borg-passphrase` (21.3.2), que dentro del repositorio no sirve porque hace falta para abrirlo y dejaría una copia de cada passphrase anterior |
 | `/home` | Las llaves autorizadas y el entorno de los administradores |
 | `/usr/local` | Los scripts propios, como el de respaldo |
 | `/var/spool/cron` | Los crontabs, si un rol los añade |
@@ -4227,6 +4234,7 @@ sudo dpkg --get-selections | sudo tee /root/paquetes-completo.txt > /dev/null
 sudo BORG_PASSCOMMAND="cat /root/.borg-passphrase" borg create \
     --stats --compression zstd,3 --exclude-caches \
     --exclude /root/.cache \
+    --exclude /root/.borg-passphrase \
     --exclude /var/log/journal \
     "/var/backups/borg/${MIHOST:?}::${MIHOST}-${MIGRUPO:?}-$(date +%Y-%m-%dT%H%M%S)" \
     /etc /root /home /usr/local /var/spool/cron /var/log
@@ -4271,7 +4279,7 @@ case "$GRUPO" in
         lista /root/paquetes-manual.txt apt-mark showmanual
         lista /root/paquetes-completo.txt dpkg --get-selections
         RUTAS=(/etc /root /home /usr/local /var/spool/cron /var/log)
-        EXCLUIR=(--exclude /root/.cache --exclude /var/log/journal)
+        EXCLUIR=(--exclude /root/.cache --exclude /root/.borg-passphrase --exclude /var/log/journal)
         RETENCION=(--keep-daily=7 --keep-weekly=4 --keep-monthly=6)
         ;;
     *)
@@ -4389,17 +4397,28 @@ printf 'restrict,command="/usr/bin/rrsync -ro /var/backups/borg/" %s\n' "${LLAVE
     "/var/lib/${MIRESPALDOS}/.ssh/authorized_keys"
 ```
 
+Cambiar esa línea le daría a quien lo haga una shell como la cuenta, en lugar de `rrsync -ro`, y su `.ssh` queda fuera de los patrones de 14.1 y 14.3, que solo cubren `/root` y `/home`. Se agrega a los dos:
+
+```bash
+echo "-w /var/lib/${MIRESPALDOS:?}/.ssh/ -p wa -k ssh" \
+  | sudo tee -a /etc/audit/rules.d/98-persistencia.rules   # se carga al reiniciar, por -e 2 (14.1)
+sudo grep -q "^/var/lib/${MIRESPALDOS}/" /etc/aide/persistencia.conf \
+  || sudo sed -i "s|^/var/spool/cron .*|&\n/var/lib/${MIRESPALDOS}/\\\\.ssh    Persist|" /etc/aide/persistencia.conf
+sudo aide --config /etc/aide/persistencia.conf --config-check && echo "✓ configuración válida"
+```
+
 Por último, la cuenta entra en `AllowUsers` (10.3) y se comprueba que lee el repositorio:
 
 ```bash
-sudo sed -i "s/^AllowUsers .*/& ${MIRESPALDOS:?}/" /etc/ssh/sshd_config.d/01-hardening.conf
-sudo grep '^AllowUsers' /etc/ssh/sshd_config.d/01-hardening.conf
+F=/etc/ssh/sshd_config.d/01-hardening.conf
+sudo grep -Eq "^AllowUsers.* ${MIRESPALDOS:?}( |$)" "$F" || sudo sed -i "s/^AllowUsers .*/& ${MIRESPALDOS}/" "$F"
+sudo grep '^AllowUsers' "$F"
 sudo sshd -t && sudo systemctl reload ssh
 
-sudo -u "${MIRESPALDOS}" find /var/backups/borg -type f ! -readable | wc -l   # 0
+(cd / && sudo -u "${MIRESPALDOS}" find /var/backups/borg -type f ! -readable | wc -l)   # 0
 ```
 
-El `find` cuenta los archivos que la cuenta no puede leer y debe dar 0. Si se usa AIDE, su próximo informe muestra `/etc/passwd`, `/etc/group`, la configuración de SSH y el script; revisado, se actualiza la base (14.3).
+El `grep` evita duplicar la cuenta si el bloque se repite. El `find` cuenta los archivos que la cuenta no puede leer y debe dar 0; corre desde `/` porque la cuenta no puede leer el directorio del administrador (`UMASK 027`, 9.4) y `find` avisaría al volver a él. Si se usa AIDE, su próximo informe muestra `/etc/passwd`, `/etc/group`, la configuración de SSH, la de AIDE, el script y, al entrar en el alcance, la `.ssh` de la cuenta; revisado, se actualiza la base (14.3).
 
 ##### 21.3.7 Copia en el servidor de respaldos
 
@@ -4476,7 +4495,12 @@ FECHA=$(date +%Y-%m-%dT%H%M%S)
 if [ -z "$DISCO" ]; then
     DESTINO=$(hostname -s)
     BASE="$LOCAL/$HOST"
-    ORIGEN="$HOST:"                      # alias de /root/.ssh/config; rrsync parte de /var/backups/borg/
+    if [ "$HOST" = "$(hostname -s)" ]; then
+        ORIGEN=/var/backups/borg/        # el propio servidor de respaldos: origen local
+    else
+        ORIGEN="$HOST:"                  # alias de /root/.ssh/config; rrsync parte de /var/backups/borg/
+    fi
+    mountpoint -q "$LOCAL" || { echo "$LOCAL no está montado" >&2; exit 1; }
 else
     DESTINO=$DISCO
     BASE="/mnt/$DISCO/$HOST"
@@ -4563,6 +4587,7 @@ EOF
 sudo bash -n /usr/local/sbin/copia-borg.sh && echo "✓ sintaxis"
 ```
 
+- Si el servidor de respaldos también es un servidor con su propio repositorio (21.3.2), se copia a sí mismo con `copia-borg.sh $(hostname -s)`, con origen local y sin cuenta ni llave SSH: su repositorio pasa así del disco del sistema al btrfs de respaldos. La comprobación de `mountpoint` evita escribir las copias en el disco del sistema si el btrfs de respaldos no montó.
 - El snapshot de solo lectura se toma antes de copiar, así que una copia fallida o un repositorio dañado en el servidor no alcanzan a la anterior: el script la restaura y avisa con un correo `[FALLO]` a root (20).
 - Si `rsync` coincide con un respaldo en curso, la copia puede quedar a medias y `borg check` la rechaza. Por eso la copia se programa fuera del horario de 21.3.5 y de los respaldos del rol.
 - `btrfs filesystem du` suma lo exclusivo y lo compartido una sola vez, que es el espacio real: los snapshots comparten los bloques que no cambiaron. Cuando el conjunto pasa de `LIMITE_GB` se descartan los snapshots más viejos, y al superar `AVISO_PCT` llega un correo `[AVISO]`.
@@ -4602,7 +4627,7 @@ sudo systemctl start "copia-borg@${MIHOST}.service"
 sudo journalctl -u "copia-borg@${MIHOST}.service" -n 5 --no-pager | grep 'Copia vigente'
 ```
 
-La primera ejecución deja la línea `Copia vigente de <host> comprobada…; 0 copias anteriores`, y la segunda crea el primer snapshot en `anteriores/`. Un servidor de respaldos que pasa el viernes apagado ejecuta la copia al encender, por `Persistent=true`. `/mnt/backups` y los discos externos se excluyen de AIDE (14.3), que no debe recorrer los repositorios; tras instalar el script y las unidades se regenera su base.
+La primera ejecución deja la línea `Copia vigente de <host> comprobada…; 0 copias anteriores`, y la segunda crea el primer snapshot en `anteriores/`. Un servidor de respaldos encendido las 24 horas puede hacer la copia a diario, con `OnCalendar=*-*-* 05:15:00` y `RandomizedDelaySec=15min` en un drop-in (`sudo systemctl edit copia-borg@<host>.timer`), fuera del horario de los respaldos (21.3.5); el límite de espacio descarta las copias anteriores sobrantes. Un servidor de respaldos que pasa el viernes apagado ejecuta la copia al encender, por `Persistent=true`. `/mnt/backups` y los discos externos se excluyen de AIDE (14.3), que no debe recorrer los repositorios; tras instalar el script y las unidades se regenera su base.
 
 ##### 21.3.8 Opcional: encendido programado del servidor de respaldos
 
@@ -4764,7 +4789,7 @@ sudo BORG_PASSCOMMAND="cat /root/.borg-passphrase" borg check --verify-data "${B
 
 #### 21.5 Prueba de restauración
 
-Mensual y obligatoria. Se extraen archivos conocidos en un directorio temporal y se comparan con los originales:
+Mensual y obligatoria. Se extraen archivos conocidos en un directorio temporal y se comparan con los originales. Si alguno cambió después del último respaldo, como `01-hardening.conf` al aplicar 21.3.6, antes se lanza uno nuevo (`sudo systemctl start borg-backup@s.o.service`) y se usa ese archivo:
 
 ```bash
 export MIHOST=$(hostname -s)
@@ -4785,7 +4810,7 @@ Un archivo cambiado después del respaldo puede diferir sin que sea un fallo; lo
 
 ```bash
 sudo BORG_PASSCOMMAND="cat /root/.borg-passphrase" borg list \
-    "/var/backups/borg/${MIHOST:?}::${ARCHIVO:?}" | grep -cE ' root/\.cache| var/log/journal'   # 0
+    "/var/backups/borg/${MIHOST:?}::${ARCHIVO:?}" | grep -cE ' root/\.cache| root/\.borg-passphrase| var/log/journal'   # 0
 sudo BORG_PASSCOMMAND="cat /root/.borg-passphrase" borg list \
     "/var/backups/borg/${MIHOST:?}::${ARCHIVO:?}" | grep -c 'etc/shadow$'                      # 1
 ```
@@ -4796,7 +4821,7 @@ El resultado se anota en la bitácora del servidor.
 
 1. Instalar Debian 13 con las etapas I y II, hasta tener SSH.
 2. Instalar borgbackup.
-3. Recuperar del gestor de contraseñas la passphrase y la clave exportada (21.3.2).
+3. Recuperar del gestor de contraseñas la passphrase y la clave exportada (21.3.2), y volver a crear `/root/.borg-passphrase` con el bloque de 21.3.2, porque no viaja en los respaldos.
 4. Copiar el repositorio del servidor desde `<servidor-respaldos>` o `<disco-externo>`, de `vigente/<host>` o de un snapshot de `anteriores/` (21.3.7), y listarlo: `borg list <repositorio>`. Si la clave del repositorio está dañada, importar la exportada con `borg key import --paper <repositorio>`.
 5. Restaurar las rutas del grupo `s.o.` (21.2) desde su archivo más reciente: `sudo borg extract <repositorio>::<host>-s.o-<fecha>`.
 6. Reinstalar paquetes: `sudo cat /root/paquetes-completo.txt | sudo dpkg --set-selections && sudo apt-get dselect-upgrade` (21.2.1).
@@ -5226,6 +5251,13 @@ Las direcciones son las del campo `Homepage` de cada paquete (`apt-cache show PA
 
 ## Historial de cambios
 
+- [0.17] – 2026-12-18
+  - Lo aprendido al desplegar con la v0.15 un VPS de Contabo reinstalado, de la sección 1 a la 22: 9.3.3 reactiva los perfiles de faillock con `pam-auth-update --enable` tras restaurar `common-auth.ori`; 14.3 crea la base de AIDE después del script y las unidades, para que el primer check salga con código 0; 14.5 explica el warning FINT-4316; 17.1, el `NTP service: n/a` hasta el reinicio.
+  - 21.3.6 vigila con auditd y AIDE la `.ssh` de la cuenta de copia, no duplica la cuenta en `AllowUsers` al repetirse y corre el `find` desde `/`; 21.2, 21.3.4 y 21.3.5 excluyen `/root/.borg-passphrase` de los respaldos, 21.6 la vuelve a crear y 21.5 lanza antes un respaldo si cambió un archivo de la prueba. En los servidores ya desplegados, el script de 21.3.5 se actualiza con la línea `EXCLUIR` nueva.
+  - [`proveedores/contabo.md`](proveedores/contabo.md) pasa a v0.3: `staticroute` puede aplicarse en el arranque y la consola VNC se deshabilita después de usarla.
+- [0.16] – 2026-12-18
+  - 13.3: el original de `10_linux` se guarda sin permiso de ejecución, porque `update-grub` ejecutaba `10_linux.ori` y duplicaba las entradas sin `--unrestricted`; se añade la comprobación de que ninguna entrada de Linux queda sin `--unrestricted`.
+  - 21.3.7: `copia-borg.sh` copia el propio servidor de respaldos con origen local y no escribe si el btrfs de respaldos no está montado; un servidor de respaldos encendido las 24 horas puede copiar a diario.
 - [0.15] – 2026-12-17
   - 20.7 ya no borra `/etc/mail.rc`, que es un conffile de `bsd-mailx` y no un resto de `mailutils`: borrarlo hacía que `debsums -ac` lo diera por ausente. Se añade cómo restaurarlo en los servidores desplegados con la v0.14.
 - [0.14] – 2026-11-27

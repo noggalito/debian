@@ -4,7 +4,7 @@ Complemento del [manual de despliegue de Debian 13 Trixie server](../13-server.m
 
 **Autor:** [Calú](https://github.com/calu777)
 **Fecha de inicio:** 2026-10-18
-**Versión:** v0.2
+**Versión:** v0.3
 
 ## 1. Cuentas y contraseñas
 
@@ -20,7 +20,7 @@ sudo visudo -c
 getent group sudo
 ```
 
-`getent group sudo` debe listar solo al usuario administrativo. La contraseña nueva de root es provisional: la sección 9.6 del manual de Debian bloquea la cuenta (`passwd -S root` muestra `L`). Desde entonces la consola VNC del panel ya no admite entrar como root, y el rescate se hace con el usuario administrativo, que sí tiene contraseña.
+`getent group sudo` debe listar solo al usuario administrativo. La contraseña nueva de root es provisional: la sección 9.6 del manual de Debian bloquea la cuenta (`passwd -S root` muestra `L`). Desde entonces la consola VNC del panel ya no admite entrar como root, y el rescate se hace con el usuario administrativo, que sí tiene contraseña. La consola se deshabilita en el panel después de usarla y se vuelve a habilitar para una emergencia; el runbook del servidor (sección 22.3.3 del manual) anota en qué estado quedó.
 
 ### 1.1 La ISO `cidata`
 
@@ -85,7 +85,7 @@ El cron no es fiable. `@reboot` corre en cuanto arranca `cron`, a menudo antes d
 ip -4 route show dev eth0 | grep -v '^default'
 ```
 
-`via <gateway>` indica que el cron se aplicó; `proto kernel scope link`, que perdió la carrera.
+`via <gateway>` indica que el cron se aplicó; `proto kernel scope link`, que perdió la carrera. El resultado varía entre arranques: en un VPS reinstalado el 2026-12-15, el cron sí se aplicó en el primer arranque, así que no se da por perdido sin mirar.
 
 > **ATENCIÓN:** este cron no se borra al limpiar la imagen. Es la única pieza de red fuera de netplan; si la red se migra según la sección 7.5 del manual de Debian, la decisión sobre esta ruta pasa a la configuración nueva.
 
